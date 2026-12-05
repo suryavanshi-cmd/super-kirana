@@ -1,0 +1,38 @@
+{
+  "android-chrome": {
+    "timings": {
+      "open demo page": 510,
+      "demo sign-in → home": 6918,
+      "tap New → name box ready": 151,
+      "save new customer + credit": 1447,
+      "tap customer → customer page": 344,
+      "save credit for existing customer": 1529,
+      "save payment → back to customer": 1366,
+      "delete customer": 854,
+      "home → More menu → customers (cached)": 399,
+      "page ttfb": 36,
+      "page domReady": 52,
+      "page load": 98
+    },
+    "consoleErrors": [],
+    "customer": "Live Test 1205154055"
+  },
+  "iphone-safari": {
+    "timings": {
+      "open demo page": 308,
+      "demo sign-in → home": 8037,
+      "tap New → name box ready": 1019,
+      "save new customer + credit": 1876,
+      "tap customer → customer page": 1239,
+      "save credit for existing customer": 2054,
+      "save payment → back to customer": 1586,
+      "delete customer": 1221,
+      "home → More menu → customers (cached)": 1746,
+      "page ttfb": 43,
+      "page domReady": 80,
+      "page load": 112
+    },
+    "consoleErrors": [],
+    "customer": "Live Test 1205154066"
+  }
+}
