@@ -3,12 +3,12 @@ import { Button, Notice } from './ui';
 import { useI18n } from '@/lib/i18n';
 import type { Key } from '@/lib/dictionary';
 import { blockedBrowser, isStandalone } from '@/lib/mic';
-import type { SpeechStatus } from '@/lib/voice/useSpeech';
+import type { SpeechMode, SpeechStatus } from '@/lib/voice/useSpeech';
 
 type Status = SpeechStatus;
 
 /** The one-line state under a mic button, the same on every screen. */
-export function speechLabel(t: (k: Key, v?: Record<string, string | number>) => string, s: { status: SpeechStatus; interim: string; mode: 'native' | 'cloud' }, idle: string): string {
+export function speechLabel(t: (k: Key, v?: Record<string, string | number>) => string, s: { status: SpeechStatus; interim: string; mode: SpeechMode }, idle: string): string {
   if (s.status === 'listening') return s.interim || (s.mode === 'cloud' ? t('vo.recording') : t('vo.listening'));
   if (s.status === 'thinking') return t('vo.thinking');
   if (s.status === 'asking') return t('vo.asking');

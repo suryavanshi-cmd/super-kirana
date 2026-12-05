@@ -29,7 +29,7 @@ jobs:
       - uses: supabase/setup-cli@v1
         with: { version: latest }
       # verify_jwt matches how each function was first deployed:
-      # auth-admin and ocr check the caller themselves; the AI functions require a signed-in user.
+      # auth-admin, ocr and voice-stream check the caller themselves; the AI functions require a signed-in user.
       - name: Deploy
         run: |
           set -e
@@ -38,9 +38,11 @@ jobs:
           supabase functions deploy ai-summary     --project-ref "$PROJECT_REF" --use-api --yes
           supabase functions deploy bill-vision    --project-ref "$PROJECT_REF" --use-api --yes
           supabase functions deploy speech-to-text --project-ref "$PROJECT_REF" --use-api --yes
+          # Live mic relay: browsers cannot send headers on a WebSocket, so it checks ?jwt= itself.
+          supabase functions deploy voice-stream   --project-ref "$PROJECT_REF" --no-verify-jwt --use-api --yes
       - name: Check every function answers
         run: |
-          for f in auth-admin ai-summary bill-vision speech-to-text ocr; do
+          for f in auth-admin ai-summary bill-vision speech-to-text ocr voice-stream; do
             code=$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS "https://$PROJECT_REF.supabase.co/functions/v1/$f")
             echo "$f → $code"; [ "$code" = "200" ] || exit 1
           done

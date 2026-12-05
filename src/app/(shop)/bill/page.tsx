@@ -37,9 +37,17 @@ function BillScreen() {
   const [pending, setPending] = useState<Pending | null>(null);
   const [failed, setFailed] = useState<string | null>(null);
   const [clearing, setClearing] = useState(false);
-  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(true);       // the hold-to-talk mic is the main way to fill a bill
   const [undo, setUndo] = useState<{ lines: Line[]; label: string } | null>(null);
   const [savingPrice, setSavingPrice] = useState<string | null>(null);
+  // Finishing: customer name + mobile asked on the confirm screen (needed for udhaar on a walk-in bill).
+  const [finName, setFinName] = useState('');
+  const [finMobile, setFinMobile] = useState('');
+  const [finErr, setFinErr] = useState<string | null>(null);
+  const [credit, setCredit] = useState(false);
+  const [newCustId, setNewCustId] = useState(newKey);
+  /** Lines of the bill just sent, when it is fully paid and the owner sent it: their rates become the shop's prices. */
+  const submitted = useRef<{ line: Line; pricePaise: number }[] | null>(null);
   const priceAtFocus = useRef<{ id: string; price: string } | null>(null);
   const fromGlobalMic = useRef<(d: BillEventDetail) => void>(() => undefined);
   useEffect(() => {
@@ -104,6 +112,16 @@ function BillScreen() {
     let lines = [...before];
     for (const op of ops) {
       if (op.kind === 'add') {
+        // Said again ("साखर 1 किलो" twice): add to the line already on the bill instead of a second line.
+        const num = /^\d+(\.\d+)?$/;
+        const same = op.product ? lines.find((x) => x.productId === op.product!.id && x.unit === op.unit && num.test(x.qty) && num.test(op.qty)
+          && (op.pricePaise === null || x.price === paiseToInputText(op.pricePaise))) : undefined;
+        if (same) {
+          const q = String(Math.round((Number(same.qty) + Number(op.qty)) * 1000) / 1000);
+          lines = lines.map((x) => (x.id === same.id ? { ...x, qty: q, flags: [] } : x));
+          notes.push(t('ch.qty', { n: same.name, a: unitText(same.qty, same.unit), b: unitText(q, same.unit) }));
+          continue;
+        }
         const nl: Line = op.product ? { ...lineFromProduct(op.product), qty: op.qty, unit: op.unit } : { id: lineId(), productId: null, name: op.name, qty: op.qty, unit: op.unit, priceUnit: op.unit, price: '', discount: '' };
         if (op.pricePaise !== null) nl.price = paiseToInputText(op.pricePaise);
         if (op.pricePaise !== null && op.product && op.pricePaise !== op.product.default_price_paise) nl.priceVia = how;
@@ -173,25 +191,78 @@ function BillScreen() {
     await clearDraft(scope);
     void customers.reload();
     toast(t('bill.saved'));
+    const snap = submitted.current;
+    submitted.current = null;
+    if (snap) void autoPrices(snap);
     router.replace(`/bills/${String(p.result?.invoice_id)}`);
   };
+  /** A fully paid bill: rates changed on it become the shop's prices for the next bills (owner only; old bills keep theirs). */
+  async function autoPrices(snap: { line: Line; pricePaise: number }[]) {
+    const list = snap.filter(({ line, pricePaise }) => {
+      const prod = line.productId ? products.data?.find((x) => x.id === line.productId) : undefined;
+      return !!prod && line.priceUnit === prod.unit && pricePaise > 0 && pricePaise !== prod.default_price_paise;
+    });
+    if (!list.length) return;
+    const res = await Promise.allSettled(list.map(({ line, pricePaise }) => rpc('change_product_price', {
+      p_shop_id: shop.id, p_product_id: line.productId, p_price_paise: pricePaise,
+      p_source: line.priceVia === 'voice' ? 'voice' : line.priceVia === 'photo' ? 'photo' : 'manual' })));
+    const ok = res.filter((r) => r.status === 'fulfilled').length;
+    const bad = res.find((r): r is PromiseRejectedResult => r.status === 'rejected');
+    if (ok) toast(t('bp.auto', { n: ok }));
+    if (bad) toast(t('bp.autoFail', { e: errorLine(t, bad.reason) }));
+    void products.reload();
+  }
   const onFailed = (p: Pending) => { setPending(null); setConfirming(false); setFailed(failedText(t, p)); setKey(newKey()); void customers.reload(); };
 
   function review() {
-    setFailed(null);
-    if (!calc!.ok) { setShowErrors(true); return; }
+    setFailed(null); setFinErr(null);
+    // A walk-in who pays less is udhaar: allowed once a customer name is given on the confirm screen.
+    const creditWalkIn = calc!.problem === 'walkin' && calc!.paidPaise !== null && calc!.paidPaise < calc!.totalPaise;
+    if (!calc!.ok && !creditWalkIn) { setShowErrors(true); return; }
+    setCredit(creditWalkIn);
     setKey(newKey());       // a fresh key for each reviewed version of the bill
     setConfirming(true);
   }
   async function submit() {
-    if (!calc!.ok || calc!.paidPaise === null) return;
+    if (!draft || !calc || calc.paidPaise === null) return;
+    let customerId = draft.customerId, customerName = draft.customerName;
+    let use = calc;
+    if (customerId === null) {
+      const name = finName.trim().replace(/\s+/g, ' ');
+      const mobile = finMobile.replace(/[\s-]/g, '').replace(/^(\+?91|0)(?=\d{10}$)/, '');
+      if (mobile && !/^[6-9]\d{9}$/.test(mobile)) { setFinErr(t('fin.badMobile')); return; }
+      if ((credit || mobile) && !name) { setFinErr(t('fin.needName')); return; }
+      if (name) {
+        const all = (customers.data ?? []).filter((c) => c.is_active);
+        const existing = (mobile ? all.find((c) => c.mobile && c.mobile.replace(/\D/g, '').endsWith(mobile)) : undefined)
+          ?? all.find((c) => c.name.trim().toLowerCase() === name.toLowerCase());
+        if (existing) {
+          // Their old dues change the totals: show the bill again with this customer, amount kept.
+          update((d) => ({ ...d, customerId: existing.id, customerName: existing.name, paid: paidText, paidTouched: true }));
+          setConfirming(false); setFinName(''); setFinMobile('');
+          toast(t('fin.existing', { n: existing.name }));
+          return;
+        }
+        setBusy(true);
+        try {
+          const r = await rpc<{ id: string }>('save_customer', { p_shop_id: shop.id, p_customer: { new_id: newCustId, opening_balance_paise: 0, name, mobile, notes: '' } });
+          customerId = r.id; customerName = name;
+          setNewCustId(newKey());
+          void customers.reload();
+        } catch (e) { setBusy(false); setFinErr(errorLine(t, e)); return; }
+        use = calcBill({ ...draft, customerId, customerName, paid: paidText, paidTouched: true }, 0);
+        update((d) => ({ ...d, customerId, customerName, paid: paidText, paidTouched: true }));   // a retry uses the same customer
+        if (!use.ok || use.paidPaise === null) { setBusy(false); setFinErr(t('bill.checkAmount')); return; }
+      } else if (!calc.ok) { setFinErr(t('fin.needName')); return; }
+    } else if (!calc.ok) return;
+    submitted.current = isOwner && use.billDuePaise === 0 ? draft.lines.map((line, i) => ({ line, pricePaise: use.lines[i].pricePaise })) : null;
     setBusy(true);
-    const p = await send(scope, { key, fn: 'create_invoice', shopId: shop.id, label: draft!.customerName ?? t('c.walkIn'), amountPaise: calc!.totalPaise,
-      args: { p_shop_id: shop.id, p_idempotency_key: key, p_customer_id: draft!.customerId, p_items: invoiceItems(draft!, calc!), p_paid_paise: calc!.paidPaise,
-        p_payment_method: draft!.method, p_payment_reference: draft!.reference.trim() || null, p_note: draft!.note.trim() || null,
-        p_source: draft!.source, p_ocr_job_id: draft!.ocrJobId } });
-    setBusy(false); setConfirming(false);
-    if (p.state === 'confirmed') await done(p); else if (p.state === 'failed') onFailed(p); else setPending(p);
+    const p = await send(scope, { key, fn: 'create_invoice', shopId: shop.id, label: customerName ?? t('c.walkIn'), amountPaise: use.totalPaise,
+      args: { p_shop_id: shop.id, p_idempotency_key: key, p_customer_id: customerId, p_items: invoiceItems(draft, use), p_paid_paise: use.paidPaise,
+        p_payment_method: draft.method, p_payment_reference: draft.reference.trim() || null, p_note: draft.note.trim() || null,
+        p_source: draft.source, p_ocr_job_id: draft.ocrJobId } });
+    setBusy(false); setConfirming(false); setFinName(''); setFinMobile('');
+    if (p.state === 'confirmed') await done(p); else if (p.state === 'failed') { submitted.current = null; onFailed(p); } else setPending(p);
   }
   const problemText = calc.problem === 'walkin' ? t('bill.walkinMustPay') : calc.problem === 'overpay' ? t('bill.overpay')
     : calc.problem === 'paid' ? t('bill.checkAmount') : calc.problem === 'lines' ? t('bill.fixLines')
@@ -326,7 +397,7 @@ function BillScreen() {
                 <Field label={t('bill.received')}>{(id) => <MoneyInput id={id} value={paidText} onChange={(e) => setPaid(e.target.value)} invalid={showErrors && (calc.problem === 'paid' || calc.problem === 'walkin' || calc.problem === 'overpay')} words />}</Field>
                 <div className="-mt-2 mb-3 grid grid-cols-2 gap-2">
                   <Button variant="secondary" onClick={() => setPaid(paiseToInputText(calc.totalPaise))}>{t('bill.fullPaid')}</Button>
-                  <Button variant="secondary" disabled={walkIn} onClick={() => setPaid('0')}>{t('bill.onCredit')}</Button>
+                  <Button variant="secondary" onClick={() => setPaid('0')}>{t('bill.onCredit')}</Button>
                 </div>
                 <p className="mb-1 text-sm font-semibold">{t('bill.method')}</p>
                 <Segmented label={t('bill.method')} value={draft.method} onChange={(m: Method) => update((d) => ({ ...d, method: m }))}
@@ -389,7 +460,14 @@ function BillScreen() {
 
       <Dialog open={confirming} title={t('bill.confirmTitle')} onClose={() => !busy && setConfirming(false)}
         actions={<><Button busy={busy} onClick={submit}>{busy ? t('bill.saving') : t('bill.confirmSave')}</Button><Button variant="ghost" disabled={busy} onClick={() => setConfirming(false)}>{t('bill.edit')}</Button></>}>
-        <p className="mb-2 font-bold">{draft.customerName ?? t('c.walkIn')}</p>
+        {walkIn ? (
+          <div className="mb-3 rounded-xl border border-line bg-slate-50 p-3" data-testid="finish-customer">
+            <p className="mb-2 text-sm font-bold">{credit ? t('fin.titleCredit') : t('fin.title')}</p>
+            <Field label={t('fin.name')} optional={!credit}>{(id) => <Input id={id} value={finName} onChange={(e) => { setFinName(e.target.value); setFinErr(null); }} maxLength={80} autoComplete="off" data-testid="fin-name" />}</Field>
+            <Field label={t('fin.mobile')} optional>{(id) => <Input id={id} value={finMobile} onChange={(e) => { setFinMobile(e.target.value); setFinErr(null); }} inputMode="tel" maxLength={14} autoComplete="off" className="num" data-testid="fin-mobile" />}</Field>
+            {finErr && <p role="alert" className="text-sm font-semibold text-red-700">{finErr}</p>}
+          </div>
+        ) : <p className="mb-2 font-bold">{draft.customerName}</p>}
         <ul className="mb-3 divide-y divide-line text-sm">
           {draft.lines.map((l, i) => (
             <li key={l.id} className="flex justify-between gap-3 py-1.5">
@@ -402,7 +480,7 @@ function BillScreen() {
         {!walkIn && <Row label={t('bill.prevDue')}><Money paise={previous} /></Row>}
         <Row label={t('bill.newBill')}><Money paise={calc.totalPaise} /></Row>
         <Row label={`${t('bill.paid')} (${t(`method.${draft.method}`)})`}><Money paise={calc.paidPaise ?? 0} /></Row>
-        {!walkIn && <Row label={t('bill.newDue')}><Money paise={calc.billDuePaise} /></Row>}
+        {(!walkIn || credit) && <Row label={t('bill.newDue')}><Money paise={calc.billDuePaise} /></Row>}
         {!walkIn && <Row label={t('bill.totalDue')} strong><Money paise={Math.max(calc.newBalancePaise, 0)} /></Row>}
         {calc.oldDuesPaidPaise > 0 && <Notice>{t('bill.split', { a: formatPaise(calc.billPaidPaise), b: formatPaise(calc.oldDuesPaidPaise) })}</Notice>}
       </Dialog>

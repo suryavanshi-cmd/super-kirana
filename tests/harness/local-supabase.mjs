@@ -4,6 +4,7 @@
 //   /functions/v1/<fn>  -> the real edge functions, run by Deno
 // It exists only for tests. Production uses real Supabase.
 import http from 'node:http';
+import net from 'node:net';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -112,8 +113,11 @@ async function auth(req, res, url) {
   send(res, 404, { msg: 'not found' });
 }
 
-const FUNCTIONS = { 'auth-admin': PORT + 10, 'ocr': PORT + 11 };
+const FUNCTIONS = { 'auth-admin': PORT + 10, 'ocr': PORT + 11, 'voice-stream': PORT + 12 };
 const FAKE_OCR_PORT = PORT + 20;
+// Stand-in for Sarvam's realtime speech socket (tests/harness/fake-sarvam.ts): answers every press with FAKE_SPEECH_TEXT.
+const FAKE_SARVAM_PORT = PORT + 21;
+export const FAKE_SPEECH_TEXT = process.env.FAKE_SPEECH_TEXT ?? '2 किलो साखर 3 साबण';
 export const FAKE_OCR_KEY = 'test-ocr-key';
 // Stand-in for api.ocr.space: checks the request the way the real API would and returns a fixed
 // handwritten-style list, so the whole cloud OCR path is exercised without the internet.
@@ -132,7 +136,7 @@ function startFakeOcr() {
 }
 function proxyFunction(req, res, name) {
   if (req.method === 'OPTIONS') return send(res, 200, {});
-  const out = http.request({ host: '127.0.0.1', port: FUNCTIONS[name], path: '/', method: req.method,
+  const out = http.request({ host: '127.0.0.1', port: FUNCTIONS[name], path: `/${new URL(req.url, 'http://x').search}`, method: req.method,
     headers: { ...req.headers, 'x-forwarded-for': req.headers['x-test-ip'] ?? '127.0.0.1' } }, (r) => {
     res.writeHead(r.statusCode ?? 500, { ...r.headers, 'access-control-allow-origin': '*' });
     r.pipe(res);
@@ -147,7 +151,10 @@ export function start() {
     ['run', '--allow-net', '--allow-env', '--quiet', path.join(root, 'supabase/functions', name, 'index.ts')],
     { env: { ...process.env, SUPABASE_URL: `http://127.0.0.1:${PORT}`, SUPABASE_ANON_KEY: ANON_KEY, SUPABASE_SERVICE_ROLE_KEY: SERVICE_KEY,
         DENO_SERVE_ADDRESS: `tcp:127.0.0.1:${port}`, NO_PROXY: '127.0.0.1,localhost,registry.npmjs.org',
-        OCR_SPACE_API_KEY: FAKE_OCR_KEY, OCR_SPACE_URL: `http://127.0.0.1:${FAKE_OCR_PORT}/parse/image` }, stdio: ['ignore', 'inherit', 'inherit'] }));
+        OCR_SPACE_API_KEY: FAKE_OCR_KEY, OCR_SPACE_URL: `http://127.0.0.1:${FAKE_OCR_PORT}/parse/image`,
+        SARVAM_API_KEY: 'sk_local_test', SARVAM_WS_URL: `ws://127.0.0.1:${FAKE_SARVAM_PORT}/` }, stdio: ['ignore', 'inherit', 'inherit'] }));
+  children.push(spawn(deno, ['run', '--allow-net', '--allow-env', '--quiet', path.join(root, 'tests/harness/fake-sarvam.ts')],
+    { env: { ...process.env, DENO_SERVE_ADDRESS: `tcp:127.0.0.1:${FAKE_SARVAM_PORT}`, FAKE_SPEECH_TEXT }, stdio: ['ignore', 'inherit', 'inherit'] }));
   const fakeOcr = startFakeOcr();
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, `http://127.0.0.1:${PORT}`);
@@ -159,6 +166,19 @@ export function start() {
     if (url.pathname.startsWith('/auth/v1')) return auth(req, res, url).catch((e) => send(res, 500, { msg: String(e) }));
     if (url.pathname === '/health') return send(res, 200, { ok: true });
     send(res, 404, { message: 'not found' });
+  });
+  // WebSocket functions (the live mic): pass the upgrade straight through to the function's port.
+  server.on('upgrade', (req, socket, head) => {
+    const m = /^\/functions\/v1\/([a-z-]+)/.exec(req.url ?? '');
+    if (!m || !FUNCTIONS[m[1]]) { socket.destroy(); return; }
+    const up = net.connect(FUNCTIONS[m[1]], '127.0.0.1', () => {
+      const q = (req.url ?? '').replace(/^\/functions\/v1\/[a-z-]+/, '') || '/';
+      up.write(`${req.method} ${q.startsWith('/') ? q : `/${q}`} HTTP/1.1\r\n${Object.entries(req.headers).map(([k, v]) => `${k}: ${v}`).join('\r\n')}\r\n\r\n`);
+      if (head?.length) up.write(head);
+      up.pipe(socket); socket.pipe(up);
+    });
+    up.on('error', () => socket.destroy());
+    socket.on('error', () => up.destroy());
   });
   server.listen(PORT, '127.0.0.1');
   const stop = () => { children.forEach((c) => c.kill()); server.close(); fakeOcr.close(); pool.end(); };

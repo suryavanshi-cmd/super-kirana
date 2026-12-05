@@ -18,6 +18,8 @@ Supabase backend serve many independent shops; each shop's data is isolated in t
 | Billing: full / partial / zero payment, old-dues split, walk-in must settle | Working, tested |
 | Collecting old dues (oldest first), receipts, reversals, returns / credits | Working, tested |
 | Home dashboard, daily / range reports, outstanding report, cash vs UPI, CSV, print, share | Working, tested |
+| **Hold-to-talk bill mic**: hold, say items ("2 किलो साखर 3 साबण"), let go — they go straight into the bill (Undo shown); live text while speaking via Sarvam realtime (`voice-stream` function), phone's own recogniser / Gemini as fallback | Working, tested against a stand-in for Sarvam |
+| Udhaar for a walk-in: name (and mobile) asked on the confirm screen, customer created; a fully paid bill makes its changed rates the shop's prices (owner) | Working, tested |
 | Scan a list with OCR.space (Engine 3 handwriting, Engine 2 fallback), review every line | Working, tested against a stand-in; real accuracy depends on the photo |
 | On-device OCR when OCR.space is unreachable (printed text only) | Working, tested |
 | Offline: cached lists, bill drafts, sync-status screen | Working, tested |

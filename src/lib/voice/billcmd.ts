@@ -77,6 +77,69 @@ function bestProduct(heard: string, products: Product[]): Product | null {
   return best && best.score >= 0.72 ? best.p : null;
 }
 
+/** One spoken change or item ("2 किलो साखर", "तेल 180 रुपये करा"). */
+function parseSegment(seg: string[], lines: CmdLine[], products: Product[], ops: BillOp[], unknown: string[]): void {
+  const nums = findNumbers(seg);
+  const isNum = seg.map(() => false);
+  for (const n of nums) for (let k = n.start; k < n.end; k++) isNum[k] = true;
+  const remove = seg.some((w) => REMOVE.test(w));
+  const add = seg.some((w) => ADD.test(w));
+  const hasCurrency = seg.some((w) => CURRENCY.test(w) || PRICE_WORD.test(w));
+
+  // Classify numbers: a number followed by a unit word is a quantity unless the unit is a "per" unit
+  // after a price ("52 रुपये किलो", "52 रुपये किलोला"); a number near ₹/rupees/rate is a price.
+  let qty: { value: number; unit: Unit } | null = null;
+  let price: number | null = null;
+  let bare: number | null = null;
+  for (const n of nums) {
+    const after = seg[n.end] ?? '';
+    const after2 = seg[n.end + 1] ?? '';
+    const before = seg[n.start - 1] ?? '';
+    const u = unitOf(after);
+    if (CURRENCY.test(after) || PRICE_WORD.test(before) || CURRENCY.test(before)) { price = n.value; continue; }
+    if (u && !(CURRENCY.test(before) || PER.test(before))) {
+      qty = { value: n.value, unit: u }; continue;
+    }
+    if (u === null && unitOf(after2) && CURRENCY.test(after)) { price = n.value; continue; }
+    bare = n.value;      // last bare number wins ("46 ऐवजी 52")
+  }
+  if (price === null && bare !== null && hasCurrency) { price = bare; bare = null; }
+
+  const nameWords = seg.filter((w, k) => !isNum[k] && !unitOf(w) && !CURRENCY.test(w) && !PRICE_WORD.test(w) && !REMOVE.test(w) && !ADD.test(w)
+    && !PER.test(w) && !FILLER.has(w.toLowerCase())).map(strip).filter((w) => w.length > 0);
+  const heard = nameWords.join(' ').trim();
+  if (!heard) { unknown.push(seg.join(' ')); return; }
+  const target = add ? null : bestLine(heard, lines, products);
+
+  if (target) {
+    const l = target.line;
+    if (remove) { ops.push({ kind: 'remove', lineId: l.id }); return; }
+    let did = false;
+    if (price !== null) { ops.push({ kind: 'price', lineId: l.id, pricePaise: Math.round(price * 100) }); did = true; }
+    if (qty) {
+      const unit = l.productId && !unitRatio(qty.unit, l.priceUnit) ? l.unit : qty.unit;
+      ops.push({ kind: 'qty', lineId: l.id, qty: String(qty.value), unit }); did = true;
+    }
+    if (!did && bare !== null) {
+      // "साखर 3" — a small bare number is a quantity, a larger one a rate.
+      if (bare < 10 && Number.isInteger(bare * 4)) ops.push({ kind: 'qty', lineId: l.id, qty: String(bare), unit: l.unit });
+      else ops.push({ kind: 'price', lineId: l.id, pricePaise: Math.round(bare * 100) });
+      did = true;
+    }
+    if (!did) unknown.push(seg.join(' '));
+    return;
+  }
+  if (remove) { unknown.push(seg.join(' ')); return; }
+  // Not on the bill yet: add it — from the shop's items when it matches one.
+  const p = bestProduct(heard, products);
+  const count = qty?.value ?? (bare !== null && bare < 1000 && price !== null ? bare : bare !== null && price === null && bare < 10 ? bare : 1);
+  const unit: Unit = qty ? (p && !unitRatio(qty.unit, p.unit) ? p.unit : qty.unit) : p?.unit ?? 'piece';
+  if (!p && price === null && !add && !qty) { unknown.push(seg.join(' ')); return; }
+  ops.push({ kind: 'add', product: p, name: p ? p.name : heard.slice(0, 120), qty: String(count), unit,
+    pricePaise: price !== null ? Math.round(price * 100) : p ? p.default_price_paise : null });
+
+}
+
 export function parseBillCommand(text: string, lines: CmdLine[], products: Product[]): CmdResult {
   const raw = normalise(text).split(' ').filter(Boolean);
   // Hindi "kar do" / "kar dijiye" ends a command; "do" there is not the number two.
@@ -90,64 +153,23 @@ export function parseBillCommand(text: string, lines: CmdLine[], products: Produ
   const ops: BillOp[] = [];
   const unknown: string[] = [];
   for (const seg of segments.filter((s) => s.length)) {
+    // Speech often comes without commas: "2 किलो साखर 1 लिटर तेल 3 साबण" or "साखर 2 किलो तेल 1 लिटर".
+    // With two or more numbers, try splitting before each number and after each unit, and keep
+    // whichever reading understands the most (ties: the fewest words left over, then no split).
+    const options: string[][][] = [[seg]];
     const nums = findNumbers(seg);
-    const isNum = seg.map(() => false);
-    for (const n of nums) for (let k = n.start; k < n.end; k++) isNum[k] = true;
-    const remove = seg.some((w) => REMOVE.test(w));
-    const add = seg.some((w) => ADD.test(w));
-    const hasCurrency = seg.some((w) => CURRENCY.test(w) || PRICE_WORD.test(w));
-
-    // Classify numbers: a number followed by a unit word is a quantity unless the unit is a "per" unit
-    // after a price ("52 रुपये किलो", "52 रुपये किलोला"); a number near ₹/rupees/rate is a price.
-    let qty: { value: number; unit: Unit } | null = null;
-    let price: number | null = null;
-    let bare: number | null = null;
-    for (const n of nums) {
-      const after = seg[n.end] ?? '';
-      const after2 = seg[n.end + 1] ?? '';
-      const before = seg[n.start - 1] ?? '';
-      const u = unitOf(after);
-      if (CURRENCY.test(after) || PRICE_WORD.test(before) || CURRENCY.test(before)) { price = n.value; continue; }
-      if (u && !(CURRENCY.test(before) || PER.test(before))) {
-        qty = { value: n.value, unit: u }; continue;
-      }
-      if (u === null && unitOf(after2) && CURRENCY.test(after)) { price = n.value; continue; }
-      bare = n.value;      // last bare number wins ("46 ऐवजी 52")
+    if (nums.length >= 2) {
+      const cut = (at: number[]) => { const parts: string[][] = []; let from = 0; for (const a of at) { if (a > from) { parts.push(seg.slice(from, a)); from = a; } } parts.push(seg.slice(from)); return parts.filter((x) => x.length); };
+      options.push(cut(nums.slice(1).map((n) => n.start)));
+      options.push(cut(nums.map((n) => (unitOf(seg[n.end] ?? '') ? n.end + 1 : n.end)).filter((a) => a < seg.length)));
     }
-    if (price === null && bare !== null && hasCurrency) { price = bare; bare = null; }
-
-    const nameWords = seg.filter((w, k) => !isNum[k] && !unitOf(w) && !CURRENCY.test(w) && !PRICE_WORD.test(w) && !REMOVE.test(w) && !ADD.test(w)
-      && !PER.test(w) && !FILLER.has(w.toLowerCase())).map(strip).filter((w) => w.length > 0);
-    const heard = nameWords.join(' ').trim();
-    if (!heard) { unknown.push(seg.join(' ')); continue; }
-    const target = add ? null : bestLine(heard, lines, products);
-
-    if (target) {
-      const l = target.line;
-      if (remove) { ops.push({ kind: 'remove', lineId: l.id }); continue; }
-      let did = false;
-      if (price !== null) { ops.push({ kind: 'price', lineId: l.id, pricePaise: Math.round(price * 100) }); did = true; }
-      if (qty) {
-        const unit = l.productId && !unitRatio(qty.unit, l.priceUnit) ? l.unit : qty.unit;
-        ops.push({ kind: 'qty', lineId: l.id, qty: String(qty.value), unit }); did = true;
-      }
-      if (!did && bare !== null) {
-        // "साखर 3" — a small bare number is a quantity, a larger one a rate.
-        if (bare < 10 && Number.isInteger(bare * 4)) ops.push({ kind: 'qty', lineId: l.id, qty: String(bare), unit: l.unit });
-        else ops.push({ kind: 'price', lineId: l.id, pricePaise: Math.round(bare * 100) });
-        did = true;
-      }
-      if (!did) unknown.push(seg.join(' '));
-      continue;
+    let best: { ops: BillOp[]; unknown: string[] } | null = null;
+    for (const parts of options) {
+      const o: BillOp[] = [], u: string[] = [];
+      for (const part of parts) parseSegment(part, lines, products, o, u);
+      if (!best || o.length - u.length > best.ops.length - best.unknown.length) best = { ops: o, unknown: u };
     }
-    if (remove) { unknown.push(seg.join(' ')); continue; }
-    // Not on the bill yet: add it — from the shop's items when it matches one.
-    const p = bestProduct(heard, products);
-    const count = qty?.value ?? (bare !== null && bare < 1000 && price !== null ? bare : bare !== null && price === null && bare < 10 ? bare : 1);
-    const unit: Unit = qty ? (p && !unitRatio(qty.unit, p.unit) ? p.unit : qty.unit) : p?.unit ?? 'piece';
-    if (!p && price === null && !add && !qty) { unknown.push(seg.join(' ')); continue; }
-    ops.push({ kind: 'add', product: p, name: p ? p.name : heard.slice(0, 120), qty: String(count), unit,
-      pricePaise: price !== null ? Math.round(price * 100) : p ? p.default_price_paise : null });
+    ops.push(...best!.ops); unknown.push(...best!.unknown);
   }
   return { ops, unknown };
 }

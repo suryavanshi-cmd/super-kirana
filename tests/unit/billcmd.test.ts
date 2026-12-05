@@ -42,4 +42,18 @@ describe('spoken bill changes', () => {
   it('reports what it did not understand', () => {
     expect(parseBillCommand('हं हं', lines, products).unknown.length).toBe(1);
   });
+  it('several items said without commas (how live speech arrives)', () => {
+    const shop = [...products, prod('p6', 'तेल', 'litre', 18000, 'Oil'), prod('p7', 'साबण', 'piece', 3000, 'Soap')];
+    const kinds = (text: string) => parseBillCommand(text, [], shop).ops.map((o) => (o.kind === 'add' ? [o.product?.id, o.qty, o.unit] : o.kind));
+    expect(kinds('2 किलो साखर 1 लिटर तेल 3 साबण')).toEqual([['p1', '2', 'kg'], ['p6', '1', 'litre'], ['p7', '3', 'piece']]);
+    expect(kinds('साखर 2 किलो तेल 1 लिटर')).toEqual([['p1', '2', 'kg'], ['p6', '1', 'litre']]);
+    expect(kinds('दोन किलो साखर एक लिटर तेल')).toEqual([['p1', '2', 'kg'], ['p6', '1', 'litre']]);
+    expect(kinds('अर्धा किलो तूर डाळ आणि 3 साबण')).toEqual([['p3', '0.5', 'kg'], ['p7', '3', 'piece']]);
+    // A spoken price stays with its item; nothing is invented from noise.
+    expect(parseBillCommand('साखर 2 किलो 90 रुपये', [], shop).ops).toEqual([{ kind: 'add', product: shop[0], name: 'साखर (सुटे)', qty: '2', unit: 'kg', pricePaise: 9000 }]);
+    expect(parseBillCommand('हं हं हं', [], shop).ops).toEqual([]);
+  });
+  it('a changed rate on the bill is not split into two commands', () => {
+    expect(parseBillCommand('साखर 46 ऐवजी 52', lines, products).ops).toEqual([{ kind: 'price', lineId: 'a', pricePaise: 5200 }]);
+  });
 });
